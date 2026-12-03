@@ -26,7 +26,9 @@
 #include <string>
 #include <vector>
 
+#include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 
 DEFINE_double(nui_webcam_lead_ms, 70.0,
@@ -38,6 +40,13 @@ DEFINE_double(nui_webcam_player_height, 1.65,
               "Built-in webcam Kinect: the player's height in metres, for how "
               "far from the camera they stand.",
               "NUI");
+DEFINE_double(nui_webcam_game_fps, 0.0,
+              "Most webcam frames a second handed to the game (0: all, about "
+              "30). Fewer lets a game whose Kinect tracking falls behind "
+              "catch up instead of running late.",
+              "NUI");
+DECLARE_bool(nui_skeleton_log);
+DECLARE_path(log_file);
 DEFINE_string(nui_webcam_device, "",
               "Built-in webcam Kinect: a camera whose name contains this text. "
               "Empty: the built-in camera, else the first one.",
@@ -132,6 +141,11 @@ class WebcamEngine {
     status_ = std::move(text);
   }
   bool OpenSession();
+  void LogInput(const WebcamPose* pose, double camera_age_s);
+  std::FILE* input_log_ = nullptr;
+  bool input_log_opened_ = false;
+  uint64_t input_log_flush_ms_ = 0;
+  double last_read_ = 0.0;
 
   std::mutex start_mutex_;
   bool started_ = false;
@@ -454,6 +468,9 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s,
 
     synth_.Build(poses, pose_count, mask, mask_w, mask_h, time_s,
                  work_depth_.data());
+    if (cvars::nui_skeleton_log) {
+      LogInput(pose_count ? &poses[0] : nullptr, camera_age_s);
+    }
 
     // The colour picture, 640x480 RGB from the camera's BGRA.
     CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
@@ -520,11 +537,50 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s,
   }
 }
 
+// The player's wrists as the camera saw them, on the same clock as
+// xenia-skeleton.csv (the game's skeletons), so the two show the game's delay.
+void WebcamEngine::LogInput(const WebcamPose* pose, double camera_age_s) {
+  const uint64_t ms = Clock::QueryHostUptimeMillis();
+  if (!input_log_opened_) {
+    input_log_opened_ = true;
+    std::filesystem::path folder =
+        cvars::log_file.empty()
+            ? xe::filesystem::GetExecutableFolder()
+            : std::filesystem::path(cvars::log_file).parent_path();
+    input_log_ = xe::filesystem::OpenFile(folder / "xenia-webcam.csv", "w");
+    if (input_log_) {
+      std::fputs("ms,wrist_l_x,wrist_l_y,wrist_r_x,wrist_r_y,neck_x,neck_y\n",
+                 input_log_);
+    }
+  }
+  if (!input_log_ || !pose) {
+    return;
+  }
+  // When the light hit the camera, not when the picture got here.
+  const uint64_t seen_ms = ms - uint64_t(camera_age_s * 1000.0);
+  std::fprintf(input_log_, "%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+               static_cast<unsigned long long>(seen_ms),
+               pose->x[kJointLeftWrist], pose->y[kJointLeftWrist],
+               pose->x[kJointRightWrist], pose->y[kJointRightWrist],
+               pose->x[kJointNeck], pose->y[kJointNeck]);
+  if (ms - input_log_flush_ms_ >= 1000) {
+    input_log_flush_ms_ = ms;
+    std::fflush(input_log_);
+  }
+}
+
 bool WebcamEngine::Read(uint16_t* depth_mm, uint8_t* rgb,
                         uint32_t* frame_number) {
   std::lock_guard<std::mutex> lock(frame_mutex_);
   if (!frame_ || frame_ == *frame_number) {
     return false;
+  }
+  if (cvars::nui_webcam_game_fps > 0.0) {
+    const double now = xe::kernel::xboxkrnl::NowSeconds();
+    if (now - last_read_ < 0.95 / cvars::nui_webcam_game_fps) {
+      return false;
+    }
+    last_read_ = now;
   }
   std::memcpy(depth_mm, depth_.data(), depth_.size() * sizeof(uint16_t));
   std::memcpy(rgb, rgb_.data(), rgb_.size());
