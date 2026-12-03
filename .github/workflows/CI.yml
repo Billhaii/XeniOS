@@ -32,7 +32,8 @@ jobs:
     # Draft PRs don't need the pipeline. Marking one ready re-triggers it.
     # The public XeniOS repository publishes through apple-publish.yml only.
     if: >-
-      github.repository != 'xenios-jp/XeniOS' && (
+      github.repository != 'xenios-jp/XeniOS' &&
+      github.ref != 'refs/heads/kinect' && (
       github.event_name != 'pull_request' ||
       github.event.pull_request.draft == false)
     permissions:
