@@ -54,6 +54,7 @@ DEFINE_bool(storage_selection_dialog, false,
             "UI");
 
 DECLARE_int32(license_mask);
+DECLARE_string(default_profile_gamertag);
 
 // From a request's completion to XN_SYS_UI false. The UI counts as active
 // until then and refuses a new request.
@@ -1441,7 +1442,10 @@ dword_result_t XamShowNuiSigninUI_entry(dword_t tracking_id, dword_t user_index,
   uint32_t users_needed = 1;
   uint32_t sent_flags = flags | static_cast<uint32_t>(SigninUiFlags::NUI);
   // xeXamNuiHudCheck(tracking_id) = success then continue else return
-  return xeXamShowSigninUI(user_index, users_needed, sent_flags);
+  result = xeXamShowSigninUI(user_index, users_needed, sent_flags);
+  // Ties the signed-in user to the player the Kinect sees (xam_nui.cc).
+  XamNuiIdentitySignIn(user_index);
+  return result;
 }
 DECLARE_XAM_EXPORT1(XamShowNuiSigninUI, kUserProfiles, kSketchy);
 

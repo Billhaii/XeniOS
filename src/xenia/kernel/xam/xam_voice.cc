@@ -48,8 +48,15 @@ DEFINE_bool(voice_chat, kVoiceChatDefault,
             "titles see a headset on the first controller.",
             "APU");
 
+DECLARE_bool(nui_mic);
+
 namespace xe {
 namespace kernel {
+namespace xboxkrnl {
+// The Kinect microphone array lives in xboxkrnl_audio.cc.
+uint32_t xeMicArraySubmit(uint32_t packet, uint32_t event);
+uint32_t xeMicArrayUnderruns();
+}  // namespace xboxkrnl
 namespace xam {
 
 namespace {
@@ -652,9 +659,48 @@ DECLARE_XAM_EXPORT1(XamVoiceSubmitPacket, kNone, kSketchy);
 
 dword_result_t XamVoiceGetMicArrayStatus_entry() {
   // Returning 0 here tells caller mic is not connected
-  return 0;
+  return cvars::nui_mic ? 1 : 0;
 }
-DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayStatus, kNone, kStub);
+DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayStatus, kNone, kSketchy);
+
+dword_result_t XamVoiceGetMicArrayAudioEx_entry(lpvoid_t packet,
+                                                lpvoid_t event) {
+  if (!cvars::nui_mic) {
+    return X_E_FAIL;
+  }
+  return xboxkrnl::xeMicArraySubmit(packet.guest_address(),
+                                    event.guest_address());
+}
+DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayAudioEx, kNone, kSketchy);
+
+dword_result_t XamVoiceGetMicArrayUnderrunStatus_entry(lpdword_t flags,
+                                                       lpdword_t count) {
+  if (flags) {
+    *flags = 0;
+  }
+  if (count) {
+    *count = xboxkrnl::xeMicArrayUnderruns();
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayUnderrunStatus, kNone, kSketchy);
+
+dword_result_t XamVoiceSetMicArrayIdleUsers_entry(dword_t users) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamVoiceSetMicArrayIdleUsers, kNone, kStub);
+
+dword_result_t XamNuiGetDeviceSerialNumber_entry(lpvoid_t buffer,
+                                                 dword_t size) {
+  // A fixed made-up serial; Kinect Sports Season Two asks for 0x11 bytes.
+  static const char kSerial[] = "XENIAKINECT00001";
+  if (!buffer || size < sizeof(kSerial)) {
+    return X_E_INVALIDARG;
+  }
+  std::memcpy(buffer, kSerial, sizeof(kSerial));
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetDeviceSerialNumber, kNone, kSketchy);
 
 }  // namespace xam
 }  // namespace kernel

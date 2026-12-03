@@ -579,6 +579,9 @@ class Emulator {
   xe::Delegate<> on_title_name_change;
   // A user signed in or out, or moved between signed in locally and to Live.
   xe::Delegate<> on_signin_changed;
+  // A game asked for the system's Kinect UI (Kinect Tuner, "Kinect
+  // required"); the app shows its Kinect window instead.
+  xe::Delegate<> on_kinect_ui_requested;
   xe::Delegate<> on_terminate;
   xe::Delegate<> on_exit;
 

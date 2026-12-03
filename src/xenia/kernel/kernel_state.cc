@@ -95,6 +95,7 @@ KernelState::KernelState(Emulator* emulator)
   xconfig_ = std::make_unique<XConfig>();
   xam_state_ = std::make_unique<xam::XamState>(emulator, this);
   guest_scheduler_ = std::make_unique<GuestScheduler>(this);
+  xam_state_->profile_manager()->EnsureDefaultProfile();
   smc_ = std::make_unique<SystemManagementController>();
   nui_ = std::make_unique<NUIController>();
 

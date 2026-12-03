@@ -15,6 +15,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/nui.h"
 #include "xenia/kernel/xam/xam_content_device.h"
+#include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xenumerator.h"
 
 DECLARE_string(media_type);
@@ -191,6 +192,10 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
 
       return result;
     }
+    case 0x0002B002:
+      // The title's skeleton frame, every frame from its NUI worker.
+      XamNuiIdentityOnFrame(buffer_ptr);
+      return X_E_SUCCESS;
     case 0x0002B004: {
       // Games used in:
       // Emerald Dashboard, Forza Horizon 2
@@ -210,9 +215,19 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
       if (!buffer_ptr) {
         return X_E_INVALIDARG;
       }
-      XELOGD("XamApp: Kinect identity callback {:08X}",
-             xe::load_and_swap<uint32_t>(buffer));
+      // NUI's identity init returns this result, and a failure there fails
+      // NuiInitialize. The Kinect sign-in UI drives it (xam_nui.cc).
+      uint32_t callback = xe::load_and_swap<uint32_t>(buffer);
+      XELOGD("XamApp: Kinect identity callback {:08X}", callback);
+      XamNuiIdentitySetCallback(callback);
       return X_E_SUCCESS;
+    }
+    case 0x0002C00C: {
+      // NuiIdentity database transfer. Its callers treat failure as "no
+      // enrolled identities", which is what an emulated console has.
+      XELOGD("XamNuiIdentityTransfer({:08X}, {:08X}) -> fail", buffer_ptr,
+             buffer_length);
+      return X_E_FAIL;
     }
     // Causes dashboard to correctly process language/region change. It does not
     // contain any buffer.

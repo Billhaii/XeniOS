@@ -14,9 +14,16 @@
 
 namespace xe {
 namespace kernel {
+namespace xboxkrnl {
+bool NuiCameraAvailable();  // xboxkrnl_nui_camera.cc
+}  // namespace xboxkrnl
 NUIController::NUIController() {};
 bool NUIController::NuiInitialized() {
-  // TODO(boma): Proper device readiness.
+  // An emulated Kinect with a camera source behind it (xenia-kinect2's
+  // nui_camera) is ready whatever the console's out-of-box flag says.
+  if (xboxkrnl::NuiCameraAvailable()) {
+    return true;
+  }
   return (KernelState::shared()->xconfig()->ReadSetting<uint32_t>(
               X_CONFIG_CATEGORY::XCONFIG_USER_CATEGORY,
               XCONFIG_USER_RETAIL_FLAGS) &
