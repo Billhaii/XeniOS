@@ -7,11 +7,16 @@ on:
   push:
     branches: [kinect]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner image (macos-26, or macos-15 when 26 is busy)"
+        required: false
+        default: "macos-26"
 
 jobs:
   build-macos-arm64:
     name: Build macOS ARM64
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -47,8 +52,10 @@ jobs:
 
       - name: Install Metal Toolchain
         # Apple's MobileAsset catalog fetch is flaky; retry with backoff. A
-        # download can also report success and leave `metal` missing.
+        # download can also report success and leave `metal` missing. Older
+        # Xcode (macos-15) ships the toolchain already.
         run: |
+          if xcrun -sdk macosx metal --version; then exit 0; fi
           for attempt in 1 2 3 4 5; do
             if sudo xcodebuild -downloadComponent MetalToolchain &&
                 xcrun -sdk macosx metal --version; then
