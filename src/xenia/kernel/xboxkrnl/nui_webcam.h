@@ -58,26 +58,37 @@ struct WebcamPose {
   std::array<float, kJointCount> confidence{};
 };
 
-// Builds 640x480 Kinect depth pictures (millimetres) from poses.
+// Builds 640x480 Kinect depth pictures (millimetres) from the poses of up to
+// kMaxPlayers people (Just Dance on the Xbox 360 takes 4 dancers).
 class WebcamDepthSynth {
  public:
   static constexpr uint32_t kWidth = 640;
   static constexpr uint32_t kHeight = 480;
+  static constexpr uint32_t kMaxPlayers = 4;
 
   WebcamDepthSynth();
 
-  // How far ahead in time the body is drawn (0 = as seen).
+  // How far ahead in time the bodies are drawn (0 = as seen).
   void set_lead_ms(float lead_ms) { lead_ms_ = lead_ms; }
-  // The player's height, for the distance from the camera.
+  // The players' height, for their distance from the camera.
   void set_player_height(float metres) { player_height_ = metres; }
 
-  // mask: mask_width * mask_height bytes, 0-255 person probability, picture
-  // coordinates as the pose (may be null). time_s: when the frame was taken.
-  // depth_out: kWidth * kHeight millimetres.
+  // poses: the people seen in this frame (the first kMaxPlayers are used).
+  // mask: mask_width * mask_height bytes, 0-255 person probability (everyone
+  // together), picture coordinates as the poses (may be null). time_s: when
+  // the frame was taken. depth_out: kWidth * kHeight millimetres.
+  void Build(const WebcamPose* poses, size_t pose_count, const uint8_t* mask,
+             uint32_t mask_width, uint32_t mask_height, double time_s,
+             uint16_t* depth_out);
   void Build(const WebcamPose& pose, const uint8_t* mask, uint32_t mask_width,
-             uint32_t mask_height, double time_s, uint16_t* depth_out);
+             uint32_t mask_height, double time_s, uint16_t* depth_out) {
+    Build(&pose, pose.found ? 1 : 0, mask, mask_width, mask_height, time_s,
+          depth_out);
+  }
 
-  float distance() const { return distance_; }
+  // Distance of the first player drawn in the last frame, metres (0: none).
+  float distance() const;
+  uint32_t players() const { return players_drawn_; }
 
  private:
   static constexpr uint32_t kW = kWidth / 2;
@@ -89,28 +100,41 @@ class WebcamDepthSynth {
     float confidence;
   };
 
-  void UpdatePoints(const WebcamPose& pose, double time_s);
-  void UpdateDistance();
-  void UpdateArmReach();
+  // One player, followed from frame to frame (smoothing and prediction need
+  // the same person's previous points).
+  struct Person {
+    bool active = false;   // has points
+    bool drawn = false;    // seen in this frame
+    uint32_t missed = 0;   // frames not seen since
+    std::array<Point, kJointCount> points{};     // smoothed, as seen
+    std::array<Point, kJointCount> predicted{};  // lead_ms_ ahead
+    std::array<float, kJointCount> vx{}, vy{};   // half-size pixels / second
+    double last_time = 0.0;
+    float distance = 2.4f;
+    // Real arm part lengths (metres), the longest they have looked.
+    float arm_len[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+    float arm_reach[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+  };
+
+  static bool Anchor(const WebcamPose& pose, float& x, float& y);
+  void Match(const WebcamPose* poses, size_t pose_count,
+             int (&person_of_pose)[kMaxPlayers]);
+  void UpdatePoints(Person& person, const WebcamPose& pose, double time_s);
+  void UpdateDistance(Person& person);
+  void UpdateArmReach(Person& person);
   void Background(std::vector<float>& depth) const;
 
   float lead_ms_ = 70.0f;
   float player_height_ = 1.65f;
-  float distance_ = 2.4f;
   float cam_height_ = 0.9f;
-  bool have_points_ = false;
-  std::array<Point, kJointCount> points_{};     // smoothed, as seen
-  std::array<Point, kJointCount> predicted_{};  // lead_ms_ ahead
-  std::array<float, kJointCount> vx_{}, vy_{};  // half-size pixels / second
-  double last_time_ = 0.0;
-  // Real arm part lengths (metres), the longest they have looked.
-  float arm_len_[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-  float arm_reach_[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+  float far_distance_ = 2.4f;  // the furthest player, for the wall
+  std::array<Person, kMaxPlayers> people_{};
+  uint32_t players_drawn_ = 0;
   uint32_t noise_seed_ = 1;
 
   // Per-frame scratch at half size.
   std::vector<float> depth_;
-  std::vector<float> mask_;
+  std::vector<float> body_;
   std::vector<uint8_t> shape_;
   std::vector<int32_t> edge_;
 };

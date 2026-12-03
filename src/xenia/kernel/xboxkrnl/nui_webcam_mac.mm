@@ -347,18 +347,26 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s) {
       }
     }
 
-    // The most confident person's pose, in the 4:3 picture's coordinates.
-    WebcamPose pose;
-    VNHumanBodyPoseObservation* best = nil;
-    for (VNHumanBodyPoseObservation* observation in pose_request_.results) {
-      if (!best || observation.confidence > best.confidence) {
-        best = observation;
+    // Everyone's pose (up to WebcamDepthSynth::kMaxPlayers, the most
+    // confident first), in the 4:3 picture's coordinates.
+    NSArray<VNHumanBodyPoseObservation*>* people = [pose_request_.results
+        sortedArrayUsingComparator:^NSComparisonResult(
+            VNHumanBodyPoseObservation* a, VNHumanBodyPoseObservation* b) {
+          return a.confidence > b.confidence   ? NSOrderedAscending
+                 : a.confidence < b.confidence ? NSOrderedDescending
+                                               : NSOrderedSame;
+        }];
+    WebcamPose poses[WebcamDepthSynth::kMaxPlayers];
+    size_t pose_count = 0;
+    for (VNHumanBodyPoseObservation* observation in people) {
+      if (pose_count >= WebcamDepthSynth::kMaxPlayers) {
+        break;
       }
-    }
-    if (best) {
+      WebcamPose& pose = poses[pose_count];
+      uint32_t seen = 0;
       for (uint32_t j = 0; j < kJointCount; ++j) {
         VNRecognizedPoint* point =
-            [best recognizedPointForJointName:JointName(j) error:nil];
+            [observation recognizedPointForJointName:JointName(j) error:nil];
         if (!point || point.confidence <= 0.0f) {
           continue;
         }
@@ -368,8 +376,17 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s) {
         pose.x[j] = float((px - crop_x) / crop_w);
         pose.y[j] = float((py - crop_y) / crop_h);
         pose.confidence[j] = point.confidence;
+        if (point.confidence >= 0.2f) {
+          ++seen;
+        }
       }
-      pose.found = true;
+      // A few stray points are not a player (a poster, a reflection).
+      if (seen >= 6) {
+        pose.found = true;
+        ++pose_count;
+      } else {
+        pose = WebcamPose();
+      }
     }
 
     // The person mask, cropped to the same 4:3 picture.
@@ -402,7 +419,8 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s) {
       CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
     }
 
-    synth_.Build(pose, mask, mask_w, mask_h, time_s, work_depth_.data());
+    synth_.Build(poses, pose_count, mask, mask_w, mask_h, time_s,
+                 work_depth_.data());
 
     // The colour picture, 640x480 RGB from the camera's BGRA.
     CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
