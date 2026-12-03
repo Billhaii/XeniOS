@@ -2314,6 +2314,12 @@ bool MetalRenderTargetCache::EncodeEdramComputeResolve(
                    resolve_info.copy_dest_extent_length, true);
   }
   encoder->setComputePipelineState(pipeline);
+  // The copy shaders' thread group sizes (LOCAL_SIZE_*_XE): 8x8, except the
+  // DXT3A_AS_1_1_1_1 one, 32x2 threads of 8x4 pixels each.
+  const MTL::Size threads_per_group =
+      copy_shader == draw_util::ResolveCopyShaderIndex::kDXT3AAs1111
+          ? MTL::Size::Make(32, 2, 1)
+          : MTL::Size::Make(8, 8, 1);
   encoder->setBuffer(dest_buffer, dest_buffer_offset, 1);
   encoder->setBuffer(edram_buffer_, 0, 2);
   encoder->useResource(dest_buffer, MTL::ResourceUsageWrite);
@@ -2344,7 +2350,7 @@ bool MetalRenderTargetCache::EncodeEdramComputeResolve(
           MTL::Size::Make(
               group_count_x,
               (row_end - row_start) >> xenos::kResolveAlignmentPixelsLog2, 1),
-          MTL::Size::Make(8, 8, 1));
+          threads_per_group);
       row_start = row_end;
     }
   } else {
@@ -2355,8 +2361,7 @@ bool MetalRenderTargetCache::EncodeEdramComputeResolve(
       encoder->setBytes(&copy_constants, sizeof(copy_constants), 0);
     }
     encoder->dispatchThreadgroups(
-        MTL::Size::Make(group_count_x, group_count_y, 1),
-        MTL::Size::Make(8, 8, 1));
+        MTL::Size::Make(group_count_x, group_count_y, 1), threads_per_group);
   }
 
   hazards.End();
@@ -2468,15 +2473,6 @@ bool MetalRenderTargetCache::ResolveWithInfo(
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
     end_tile_pass("empty");
     return true;
-  }
-
-  if (resolve_info.copy_dest_extent_length &&
-      resolve_info.rb_copy_control.copy_command ==
-          xenos::CopyCommand::kConvertTo1111) {
-    // TODO(xenios-jp): D3D12 performs it (resolve_dxt3aas1111). Not ported: no
-    // trace or log seen uses it.
-    XELOGW("MetalResolve: resolve copy command 2 is not supported");
-    resolve_info.copy_dest_extent_length = 0;
   }
 
   if (!resolve_info.copy_dest_extent_length) {
@@ -3005,9 +3001,7 @@ void MetalRenderTargetCache::PlanResolveStoreActions(
   }
   // The render targets the copy reads, through the dump or directly.
   std::vector<ResolveCopyDumpRectangle> read_rectangles;
-  if (resolve_info.copy_dest_extent_length &&
-      resolve_info.rb_copy_control.copy_command !=
-          xenos::CopyCommand::kConvertTo1111) {
+  if (resolve_info.copy_dest_extent_length) {
     uint32_t base, row_length_used, rows, pitch;
     resolve_info.GetCopyEdramTileSpan(base, row_length_used, rows, pitch);
     GetResolveCopyRectanglesToDump(base, row_length_used, rows, pitch,
@@ -3149,9 +3143,7 @@ bool MetalRenderTargetCache::GetResolveClearTileRanges(
 const char* MetalRenderTargetCache::GetPostPassResolveConflict(
     const draw_util::ResolveInfo& resolve_info) const {
   // The tiles the copy reads, and the guest memory it writes.
-  const bool copies = resolve_info.copy_dest_extent_length &&
-                      resolve_info.rb_copy_control.copy_command !=
-                          xenos::CopyCommand::kConvertTo1111;
+  const bool copies = resolve_info.copy_dest_extent_length != 0;
   uint32_t read_start = 0, read_length = 0;
   if (copies) {
     uint32_t row_length_used, rows, pitch;
@@ -3278,9 +3270,7 @@ bool MetalRenderTargetCache::PostPassResolvesWrite(uint32_t start,
 void MetalRenderTargetCache::KeepStoresOfResolveReads(
     const draw_util::ResolveInfo& resolve_info) {
   if (dead_store_render_targets_.empty() ||
-      !resolve_info.copy_dest_extent_length ||
-      resolve_info.rb_copy_control.copy_command ==
-          xenos::CopyCommand::kConvertTo1111) {
+      !resolve_info.copy_dest_extent_length) {
     return;
   }
   uint32_t base, row_length_used, rows, pitch;

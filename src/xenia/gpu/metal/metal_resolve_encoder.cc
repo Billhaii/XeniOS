@@ -29,6 +29,7 @@
 #include "xenia/gpu/metal/metal_transfer_encoder.h"
 #include "xenia/gpu/metal/metal_util.h"
 #include "xenia/gpu/shaders/bytecode/metal/metal_tile_resolve_cs.h"
+#include "xenia/gpu/shaders/bytecode/metal/resolve_dxt3aas1111_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/resolve_fast_32bpp_1x2xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/resolve_fast_32bpp_1x2xmsaa_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/resolve_fast_32bpp_4xmsaa_cs.h"
@@ -324,6 +325,12 @@ constexpr ResolvePipelineEntry kResolvePipelineEntries[] = {
      "resolve_full_128bpp", resolve_full_128bpp_scaled_cs_metallib,
      sizeof(resolve_full_128bpp_scaled_cs_metallib),
      "resolve_full_128bpp_scaled"},
+    // Copy command 2 (k_DXT3A_AS_1_1_1_1 masks, the Kinect skeleton tracker's
+    // GPU pyramid). Only done without resolution scaling (GetResolveInfo).
+    {draw_util::ResolveCopyShaderIndex::kDXT3AAs1111,
+     resolve_dxt3aas1111_cs_metallib,
+     sizeof(resolve_dxt3aas1111_cs_metallib), "resolve_dxt3aas1111", nullptr,
+     0, nullptr},
 };
 
 struct DirectResolvePipelineEntry {
@@ -425,6 +432,9 @@ bool MetalResolveEncoder::Initialize(MTL::Device* device,
 
   if (draw_resolution_scaled) {
     for (const ResolvePipelineEntry& entry : kResolvePipelineEntries) {
+      if (!entry.scaled_metallib) {
+        continue;
+      }
       auto* pso = CreateComputePipelineFromEmbeddedLibrary(
           device_, entry.scaled_metallib, entry.scaled_metallib_size,
           entry.scaled_name);
