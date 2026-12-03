@@ -37,6 +37,8 @@
 	<string>${MACOSX_BUNDLE_ICON_FILE}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Kinect games see you through the camera, standing in for a Kinect.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Voice chat in games uses your microphone, like a headset on the first controller.</string>
 	<key>NSPrincipalClass</key>

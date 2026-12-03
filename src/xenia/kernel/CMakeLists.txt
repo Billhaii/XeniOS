@@ -30,6 +30,16 @@ elseif(APPLE)
     ${CMAKE_CURRENT_SOURCE_DIR}/xam/xhttp_host_apple.mm
   )
   target_link_libraries(xenia-kernel PUBLIC "-framework Foundation")
+  if(NOT XE_PLATFORM_IOS)
+    # The Mac's webcam as the emulated Kinect (camera + Apple Vision).
+    target_sources(xenia-kernel PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/xboxkrnl/nui_webcam_mac.mm
+    )
+    target_link_libraries(xenia-kernel PUBLIC
+      "-framework AVFoundation" "-framework CoreMedia"
+      "-framework CoreVideo" "-framework Vision"
+    )
+  endif()
 endif()
 xe_target_defaults(xenia-kernel)
 

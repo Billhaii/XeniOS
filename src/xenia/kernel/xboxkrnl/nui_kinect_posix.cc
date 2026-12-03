@@ -40,7 +40,19 @@
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/platform.h"
+#include "xenia/kernel/xboxkrnl/nui_webcam.h"
 
+#if XE_PLATFORM_MAC
+#define XE_NUI_WEBCAM_SOURCE_DEFAULT "builtin"
+#else
+#define XE_NUI_WEBCAM_SOURCE_DEFAULT "file"
+#endif
+DEFINE_string(nui_webcam_source, XE_NUI_WEBCAM_SOURCE_DEFAULT,
+              "Where the webcam Kinect's frames come from: builtin (the Mac's "
+              "camera read by Xenia itself, with Apple Vision) or file "
+              "(webcam_kinect.py through nui_webcam_file).",
+              "NUI");
 DEFINE_string(nui_webcam_file, "",
               "Shared file webcam_kinect.py writes its frames to. Empty: "
               "XeniaWebcamKinect in $TMPDIR, /dev/shm or /tmp.",
@@ -105,6 +117,8 @@ uint32_t LoadU32(const volatile uint8_t* p) {
 struct KinectCamera::Impl {
   std::mutex mutex;
   bool started = false;
+  bool builtin = false;  // WebcamKinect, not webcam_kinect.py's file
+  uint32_t builtin_frame = 0;
   const uint8_t* view = nullptr;
   std::string path;
   uint32_t last_seq = 0;
@@ -204,6 +218,17 @@ bool KinectCamera::Start(const std::string& mode) {
     impl_->started = true;
     impl_->count_start = std::chrono::steady_clock::now();
     impl_->last_frame_time = impl_->count_start;
+    if (cvars::nui_webcam_source == "builtin") {
+      if (WebcamKinect::Get()->Start()) {
+        impl_->builtin = true;
+        XELOGI("Kinect: built-in webcam source ({})",
+               WebcamKinect::Get()->status());
+        return true;
+      }
+      XELOGW("Kinect: built-in webcam unavailable ({}), using "
+             "webcam_kinect.py's frames",
+             WebcamKinect::Get()->status());
+    }
     LogKinectReport();
     // The sensor is present from the start, so a game started before
     // webcam_kinect.py still finds a Kinect; frames come once it runs.
@@ -225,6 +250,17 @@ bool KinectCamera::Read(uint16_t* depth_mm, uint8_t* rgb,
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (!impl_->started) {
     return false;
+  }
+  if (impl_->builtin) {
+    if (!WebcamKinect::Get()->Read(depth_mm, rgb, &impl_->builtin_frame)) {
+      return false;
+    }
+    ++impl_->frame;
+    if (impl_->frame == *frame_number) {
+      ++impl_->frame;
+    }
+    *frame_number = impl_->frame;
+    return true;
   }
   auto now = std::chrono::steady_clock::now();
   if (!impl_->view) {
@@ -285,6 +321,10 @@ void KinectCamera::Stop() {
     return;
   }
   std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (impl_->builtin) {
+    WebcamKinect::Get()->Stop();
+    impl_->builtin = false;
+  }
   impl_->Unmap();
   impl_->started = false;
   impl_->fps = 0.0f;
@@ -299,7 +339,12 @@ KinectCamera::Status KinectCamera::GetStatus() {
     return status;
   }
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  if (impl_->started) {
+  if (impl_->started && impl_->builtin) {
+    status.kind = KinectSensorKind::kKinect1;
+    status.streaming = true;
+    status.frames_per_second = WebcamKinect::Get()->frames_per_second();
+    status.message = WebcamKinect::Get()->status();
+  } else if (impl_->started) {
     status.kind = KinectSensorKind::kKinect1;
     status.streaming = impl_->view != nullptr;
     status.frames_per_second = impl_->fps;

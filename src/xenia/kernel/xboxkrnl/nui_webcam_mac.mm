@@ -1,0 +1,490 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Copyright 2026 Ben Vanik. All rights reserved.                             *
+ * Released under the BSD license - see LICENSE in the root for more details. *
+ ******************************************************************************
+ */
+
+// The Mac's webcam as the emulated Kinect, inside Xenia: AVFoundation for the
+// camera, Apple Vision for the player's body pose and outline (it runs on the
+// Neural Engine, so it costs little CPU and stays at full speed with Xenia
+// fullscreen), and WebcamDepthSynth for the Kinect depth picture.
+
+#include "xenia/kernel/xboxkrnl/nui_webcam.h"
+
+#import <AVFoundation/AVFoundation.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Vision/Vision.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
+
+DEFINE_double(nui_webcam_lead_ms, 70.0,
+              "Built-in webcam Kinect: draw the body this many milliseconds "
+              "ahead of what the camera saw, to make up for the delay of the "
+              "camera and the game's tracker (raise it if scoring is late).",
+              "NUI");
+DEFINE_double(nui_webcam_player_height, 1.65,
+              "Built-in webcam Kinect: the player's height in metres, for how "
+              "far from the camera they stand.",
+              "NUI");
+DEFINE_string(nui_webcam_device, "",
+              "Built-in webcam Kinect: a camera whose name contains this text. "
+              "Empty: the built-in camera, else the first one.",
+              "NUI");
+
+namespace xe {
+namespace kernel {
+namespace xboxkrnl {
+class WebcamEngine;
+}  // namespace xboxkrnl
+}  // namespace kernel
+}  // namespace xe
+
+@interface XeWebcamDelegate
+    : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(nonatomic, assign) xe::kernel::xboxkrnl::WebcamEngine* engine;
+@end
+
+namespace xe {
+namespace kernel {
+namespace xboxkrnl {
+
+namespace {
+
+double NowSeconds() {
+  return std::chrono::duration<double>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+constexpr uint32_t kWidth = WebcamDepthSynth::kWidth;
+constexpr uint32_t kHeight = WebcamDepthSynth::kHeight;
+
+// Vision's joint names in WebcamJoint order.
+VNHumanBodyPoseObservationJointName JointName(uint32_t joint) {
+  switch (joint) {
+    case kJointNose:
+      return VNHumanBodyPoseObservationJointNameNose;
+    case kJointLeftEar:
+      return VNHumanBodyPoseObservationJointNameLeftEar;
+    case kJointRightEar:
+      return VNHumanBodyPoseObservationJointNameRightEar;
+    case kJointNeck:
+      return VNHumanBodyPoseObservationJointNameNeck;
+    case kJointLeftShoulder:
+      return VNHumanBodyPoseObservationJointNameLeftShoulder;
+    case kJointRightShoulder:
+      return VNHumanBodyPoseObservationJointNameRightShoulder;
+    case kJointLeftElbow:
+      return VNHumanBodyPoseObservationJointNameLeftElbow;
+    case kJointRightElbow:
+      return VNHumanBodyPoseObservationJointNameRightElbow;
+    case kJointLeftWrist:
+      return VNHumanBodyPoseObservationJointNameLeftWrist;
+    case kJointRightWrist:
+      return VNHumanBodyPoseObservationJointNameRightWrist;
+    case kJointRoot:
+      return VNHumanBodyPoseObservationJointNameRoot;
+    case kJointLeftHip:
+      return VNHumanBodyPoseObservationJointNameLeftHip;
+    case kJointRightHip:
+      return VNHumanBodyPoseObservationJointNameRightHip;
+    case kJointLeftKnee:
+      return VNHumanBodyPoseObservationJointNameLeftKnee;
+    case kJointRightKnee:
+      return VNHumanBodyPoseObservationJointNameRightKnee;
+    case kJointLeftAnkle:
+      return VNHumanBodyPoseObservationJointNameLeftAnkle;
+    case kJointRightAnkle:
+    default:
+      return VNHumanBodyPoseObservationJointNameRightAnkle;
+  }
+}
+
+}  // namespace
+
+class WebcamEngine {
+ public:
+  bool Start();
+  void Stop();
+  void Process(CVPixelBufferRef frame, double time_s);
+  bool Read(uint16_t* depth_mm, uint8_t* rgb, uint32_t* frame_number);
+  float fps() const { return fps_.load(); }
+  std::string status() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return status_;
+  }
+
+ private:
+  void SetStatus(std::string text) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_ = std::move(text);
+  }
+  bool OpenSession();
+
+  std::mutex start_mutex_;
+  bool started_ = false;
+  AVCaptureSession* session_ = nil;
+  XeWebcamDelegate* delegate_ = nil;
+  dispatch_queue_t queue_ = nullptr;
+  VNDetectHumanBodyPoseRequest* pose_request_ = nil;
+  VNGeneratePersonSegmentationRequest* mask_request_ = nil;
+
+  WebcamDepthSynth synth_;
+  std::vector<uint8_t> mask_;
+  std::vector<uint16_t> work_depth_ = std::vector<uint16_t>(kWidth * kHeight);
+  std::vector<uint8_t> work_rgb_ = std::vector<uint8_t>(kWidth * kHeight * 3);
+
+  std::mutex frame_mutex_;
+  std::vector<uint16_t> depth_ = std::vector<uint16_t>(kWidth * kHeight);
+  std::vector<uint8_t> rgb_ = std::vector<uint8_t>(kWidth * kHeight * 3);
+  uint32_t frame_ = 0;
+
+  std::atomic<float> fps_{0.0f};
+  uint32_t counted_ = 0;
+  double count_start_ = 0.0;
+  std::mutex status_mutex_;
+  std::string status_ = "Not started.";
+};
+
+bool WebcamEngine::OpenSession() {
+  // Built without ARC: objects made with alloc are released by hand, the
+  // others belong to this pool.
+  @autoreleasepool {
+  NSArray<AVCaptureDeviceType>* types = @[
+    AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal,
+    AVCaptureDeviceTypeContinuityCamera
+  ];
+  AVCaptureDeviceDiscoverySession* discovery = [AVCaptureDeviceDiscoverySession
+      discoverySessionWithDeviceTypes:types
+                            mediaType:AVMediaTypeVideo
+                             position:AVCaptureDevicePositionUnspecified];
+  AVCaptureDevice* device = nil;
+  NSString* wanted =
+      [NSString stringWithUTF8String:cvars::nui_webcam_device.c_str()];
+  for (AVCaptureDevice* candidate in discovery.devices) {
+    XELOGI("Kinect webcam: camera found: {}",
+           candidate.localizedName.UTF8String);
+    if (wanted.length &&
+        [candidate.localizedName rangeOfString:wanted
+                                       options:NSCaseInsensitiveSearch]
+                .location != NSNotFound) {
+      device = candidate;
+      break;
+    }
+    if (!device ||
+        (candidate.deviceType == AVCaptureDeviceTypeBuiltInWideAngleCamera &&
+         device.deviceType != AVCaptureDeviceTypeBuiltInWideAngleCamera)) {
+      device = candidate;
+    }
+  }
+  if (!device) {
+    SetStatus("No camera found.");
+    XELOGW("Kinect webcam: no camera found");
+    return false;
+  }
+
+  NSError* error = nil;
+  AVCaptureDeviceInput* input = [AVCaptureDeviceInput deviceInputWithDevice:device
+                                                                      error:&error];
+  if (!input) {
+    SetStatus("The camera could not be opened.");
+    XELOGW("Kinect webcam: cannot open {}: {}", device.localizedName.UTF8String,
+           error ? error.localizedDescription.UTF8String : "unknown error");
+    return false;
+  }
+  session_ = [[AVCaptureSession alloc] init];
+  [session_ beginConfiguration];
+  if ([session_ canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+    session_.sessionPreset = AVCaptureSessionPreset640x480;
+  } else if ([session_ canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+    session_.sessionPreset = AVCaptureSessionPreset1280x720;
+  }
+  if (![session_ canAddInput:input]) {
+    [session_ commitConfiguration];
+    SetStatus("The camera could not be used.");
+    return false;
+  }
+  [session_ addInput:input];
+
+  AVCaptureVideoDataOutput* output = [[AVCaptureVideoDataOutput alloc] init];
+  output.videoSettings = @{
+    (NSString*)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
+  };
+  // Only the newest picture: an old one waiting would be delay.
+  output.alwaysDiscardsLateVideoFrames = YES;
+  queue_ = dispatch_queue_create(
+      "xenia.kinect.webcam",
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                              QOS_CLASS_USER_INTERACTIVE, 0));
+  delegate_ = [[XeWebcamDelegate alloc] init];
+  delegate_.engine = this;
+  [output setSampleBufferDelegate:delegate_ queue:queue_];
+  if (![session_ canAddOutput:output]) {
+    [output release];
+    [session_ commitConfiguration];
+    SetStatus("The camera could not be used.");
+    return false;
+  }
+  [session_ addOutput:output];
+  [output release];  // the session keeps it
+  [session_ commitConfiguration];
+
+  pose_request_ = [[VNDetectHumanBodyPoseRequest alloc] init];
+  mask_request_ = [[VNGeneratePersonSegmentationRequest alloc] init];
+  mask_request_.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+  mask_request_.outputPixelFormat = kCVPixelFormatType_OneComponent8;
+
+  count_start_ = xe::kernel::xboxkrnl::NowSeconds();
+  [session_ startRunning];
+  SetStatus(std::string("Webcam: ") + device.localizedName.UTF8String);
+  XELOGI("Kinect webcam: using {}", device.localizedName.UTF8String);
+  return true;
+  }  // @autoreleasepool
+}
+
+bool WebcamEngine::Start() {
+  std::lock_guard<std::mutex> lock(start_mutex_);
+  if (started_) {
+    return true;
+  }
+  synth_.set_lead_ms(float(cvars::nui_webcam_lead_ms));
+  synth_.set_player_height(float(cvars::nui_webcam_player_height));
+  AVAuthorizationStatus access =
+      [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+  if (access == AVAuthorizationStatusDenied ||
+      access == AVAuthorizationStatusRestricted) {
+    SetStatus("Camera access is off for Xenia (System Settings > Privacy & "
+              "Security > Camera).");
+    XELOGW("Kinect webcam: camera access denied; allow it in System Settings "
+           "> Privacy & Security > Camera");
+    return false;
+  }
+  started_ = true;
+  if (access == AVAuthorizationStatusNotDetermined) {
+    // macOS asks the player; the camera starts once they allow it. The Kinect
+    // is present meanwhile, so the game keeps waiting for frames.
+    SetStatus("Waiting for camera permission.");
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                             completionHandler:^(BOOL granted) {
+                               if (granted) {
+                                 std::lock_guard<std::mutex> start_lock(
+                                     start_mutex_);
+                                 if (started_ && !session_) {
+                                   OpenSession();
+                                 }
+                               } else {
+                                 SetStatus("Camera access was not allowed.");
+                                 XELOGW("Kinect webcam: camera access not "
+                                        "allowed");
+                               }
+                             }];
+    return true;
+  }
+  if (!OpenSession()) {
+    started_ = false;
+    return false;
+  }
+  return true;
+}
+
+void WebcamEngine::Stop() {
+  std::lock_guard<std::mutex> lock(start_mutex_);
+  if (session_) {
+    [session_ stopRunning];
+    [session_ release];
+    session_ = nil;
+  }
+  if (delegate_) {
+    delegate_.engine = nullptr;
+    [delegate_ release];
+    delegate_ = nil;
+  }
+  started_ = false;
+  fps_ = 0.0f;
+  SetStatus("Stopped.");
+}
+
+void WebcamEngine::Process(CVPixelBufferRef frame, double time_s) {
+  @autoreleasepool {
+    const size_t frame_width = CVPixelBufferGetWidth(frame);
+    const size_t frame_height = CVPixelBufferGetHeight(frame);
+    if (!frame_width || !frame_height) {
+      return;
+    }
+    // The Kinect's 4:3 picture: the middle of a wider camera frame.
+    double crop_w = double(frame_width), crop_h = double(frame_height);
+    if (crop_w * 3 > crop_h * 4) {
+      crop_w = crop_h * 4 / 3;
+    } else {
+      crop_h = crop_w * 3 / 4;
+    }
+    const double crop_x = (frame_width - crop_w) / 2;
+    const double crop_y = (frame_height - crop_h) / 2;
+
+    VNImageRequestHandler* handler = [[[VNImageRequestHandler alloc]
+        initWithCVPixelBuffer:frame
+                      options:@{}] autorelease];
+    NSError* error = nil;
+    if (![handler performRequests:@[ pose_request_, mask_request_ ]
+                            error:&error]) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        XELOGW("Kinect webcam: Vision failed: {}",
+               error ? error.localizedDescription.UTF8String : "unknown");
+      }
+    }
+
+    // The most confident person's pose, in the 4:3 picture's coordinates.
+    WebcamPose pose;
+    VNHumanBodyPoseObservation* best = nil;
+    for (VNHumanBodyPoseObservation* observation in pose_request_.results) {
+      if (!best || observation.confidence > best.confidence) {
+        best = observation;
+      }
+    }
+    if (best) {
+      for (uint32_t j = 0; j < kJointCount; ++j) {
+        VNRecognizedPoint* point =
+            [best recognizedPointForJointName:JointName(j) error:nil];
+        if (!point || point.confidence <= 0.0f) {
+          continue;
+        }
+        // Vision's origin is the bottom left.
+        double px = point.location.x * frame_width;
+        double py = (1.0 - point.location.y) * frame_height;
+        pose.x[j] = float((px - crop_x) / crop_w);
+        pose.y[j] = float((py - crop_y) / crop_h);
+        pose.confidence[j] = point.confidence;
+      }
+      pose.found = true;
+    }
+
+    // The person mask, cropped to the same 4:3 picture.
+    const uint8_t* mask = nullptr;
+    uint32_t mask_w = 0, mask_h = 0;
+    VNPixelBufferObservation* mask_observation =
+        mask_request_.results.firstObject;
+    if (mask_observation && mask_observation.pixelBuffer) {
+      CVPixelBufferRef buffer = mask_observation.pixelBuffer;
+      CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+      const size_t full_w = CVPixelBufferGetWidth(buffer);
+      const size_t full_h = CVPixelBufferGetHeight(buffer);
+      const size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+      const auto* base =
+          static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(buffer));
+      if (base && full_w && full_h) {
+        const size_t x0 = size_t(crop_x / frame_width * full_w);
+        const size_t y0 = size_t(crop_y / frame_height * full_h);
+        mask_w = uint32_t(std::max<double>(1, crop_w / frame_width * full_w));
+        mask_h = uint32_t(std::max<double>(1, crop_h / frame_height * full_h));
+        mask_w = uint32_t(std::min<size_t>(mask_w, full_w - x0));
+        mask_h = uint32_t(std::min<size_t>(mask_h, full_h - y0));
+        mask_.resize(size_t(mask_w) * mask_h);
+        for (uint32_t y = 0; y < mask_h; ++y) {
+          std::memcpy(&mask_[size_t(y) * mask_w], base + (y0 + y) * stride + x0,
+                      mask_w);
+        }
+        mask = mask_.data();
+      }
+      CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    }
+
+    synth_.Build(pose, mask, mask_w, mask_h, time_s, work_depth_.data());
+
+    // The colour picture, 640x480 RGB from the camera's BGRA.
+    CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    const auto* bgra =
+        static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(frame));
+    const size_t stride = CVPixelBufferGetBytesPerRow(frame);
+    if (bgra) {
+      for (uint32_t y = 0; y < kHeight; ++y) {
+        const size_t sy = std::min(size_t(crop_y + (y + 0.5) * crop_h / kHeight),
+                                   frame_height - 1);
+        const uint8_t* row = bgra + sy * stride;
+        uint8_t* out = &work_rgb_[size_t(y) * kWidth * 3];
+        for (uint32_t x = 0; x < kWidth; ++x) {
+          const size_t sx = std::min(
+              size_t(crop_x + (x + 0.5) * crop_w / kWidth), frame_width - 1);
+          out[x * 3 + 0] = row[sx * 4 + 2];
+          out[x * 3 + 1] = row[sx * 4 + 1];
+          out[x * 3 + 2] = row[sx * 4 + 0];
+        }
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+
+    {
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      depth_.swap(work_depth_);
+      rgb_.swap(work_rgb_);
+      ++frame_;
+    }
+    ++counted_;
+    double now = xe::kernel::xboxkrnl::NowSeconds();
+    if (now - count_start_ >= 1.0) {
+      fps_ = float(counted_ / (now - count_start_));
+      counted_ = 0;
+      count_start_ = now;
+    }
+  }
+}
+
+bool WebcamEngine::Read(uint16_t* depth_mm, uint8_t* rgb,
+                        uint32_t* frame_number) {
+  std::lock_guard<std::mutex> lock(frame_mutex_);
+  if (!frame_ || frame_ == *frame_number) {
+    return false;
+  }
+  std::memcpy(depth_mm, depth_.data(), depth_.size() * sizeof(uint16_t));
+  std::memcpy(rgb, rgb_.data(), rgb_.size());
+  *frame_number = frame_;
+  return true;
+}
+
+namespace {
+WebcamEngine& Engine() {
+  static WebcamEngine engine;
+  return engine;
+}
+}  // namespace
+
+WebcamKinect* WebcamKinect::Get() {
+  static WebcamKinect webcam;
+  return &webcam;
+}
+bool WebcamKinect::Start() { return Engine().Start(); }
+void WebcamKinect::Stop() { Engine().Stop(); }
+bool WebcamKinect::Read(uint16_t* depth_mm, uint8_t* rgb,
+                        uint32_t* frame_number) {
+  return Engine().Read(depth_mm, rgb, frame_number);
+}
+float WebcamKinect::frames_per_second() const { return Engine().fps(); }
+std::string WebcamKinect::status() const { return Engine().status(); }
+
+}  // namespace xboxkrnl
+}  // namespace kernel
+}  // namespace xe
+
+@implementation XeWebcamDelegate
+- (void)captureOutput:(AVCaptureOutput*)output
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+           fromConnection:(AVCaptureConnection*)connection {
+  CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sampleBuffer);
+  if (frame && self.engine) {
+    self.engine->Process(frame, xe::kernel::xboxkrnl::NowSeconds());
+  }
+}
+@end
