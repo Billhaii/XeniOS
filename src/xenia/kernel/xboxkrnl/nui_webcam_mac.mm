@@ -118,7 +118,7 @@ class WebcamEngine {
  public:
   bool Start();
   void Stop();
-  void Process(CVPixelBufferRef frame, double time_s);
+  void Process(CVPixelBufferRef frame, double time_s, double camera_age_s);
   bool Read(uint16_t* depth_mm, uint8_t* rgb, uint32_t* frame_number);
   float fps() const { return fps_.load(); }
   std::string status() {
@@ -150,6 +150,17 @@ class WebcamEngine {
   std::vector<uint16_t> depth_ = std::vector<uint16_t>(kWidth * kHeight);
   std::vector<uint8_t> rgb_ = std::vector<uint8_t>(kWidth * kHeight * 3);
   uint32_t frame_ = 0;
+  double frame_time_ = 0.0;  // when the newest frame was finished
+
+  // Where the delay goes, logged every few seconds: the camera's own (light
+  // to picture), our work, and how long a frame waits for the game.
+  struct Stats {
+    uint32_t frames = 0, reads = 0, players = 0;
+    double camera_age = 0, work = 0, work_max = 0, wait = 0;
+  };
+  std::mutex stats_mutex_;
+  Stats stats_;
+  double stats_start_ = 0.0;
 
   std::atomic<float> fps_{0.0f};
   uint32_t counted_ = 0;
@@ -247,7 +258,28 @@ bool WebcamEngine::OpenSession() {
   mask_request_.outputPixelFormat = kCVPixelFormatType_OneComponent8;
 
   count_start_ = xe::kernel::xboxkrnl::NowSeconds();
+  // A steady 30 pictures a second. In a dim room the camera otherwise
+  // lengthens its exposure and slows to 10-15, and each picture comes later.
+  // Locked across startRunning so the session preset doesn't undo it.
+  bool locked = [device lockForConfiguration:&error];
+  if (locked) {
+    bool can_30 = false;
+    for (AVFrameRateRange* range in
+         device.activeFormat.videoSupportedFrameRateRanges) {
+      if (range.minFrameRate <= 30.0 && range.maxFrameRate >= 30.0) {
+        can_30 = true;
+      }
+    }
+    if (can_30) {
+      device.activeVideoMinFrameDuration = CMTimeMake(1, 30);
+      device.activeVideoMaxFrameDuration = CMTimeMake(1, 30);
+      XELOGI("Kinect webcam: camera held at 30 fps");
+    }
+  }
   [session_ startRunning];
+  if (locked) {
+    [device unlockForConfiguration];
+  }
   SetStatus(std::string("Webcam: ") + device.localizedName.UTF8String);
   XELOGI("Kinect webcam: using {}", device.localizedName.UTF8String);
   return true;
@@ -316,7 +348,8 @@ void WebcamEngine::Stop() {
   SetStatus("Stopped.");
 }
 
-void WebcamEngine::Process(CVPixelBufferRef frame, double time_s) {
+void WebcamEngine::Process(CVPixelBufferRef frame, double time_s,
+                           double camera_age_s) {
   @autoreleasepool {
     const size_t frame_width = CVPixelBufferGetWidth(frame);
     const size_t frame_height = CVPixelBufferGetHeight(frame);
@@ -449,9 +482,36 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s) {
       depth_.swap(work_depth_);
       rgb_.swap(work_rgb_);
       ++frame_;
+      frame_time_ = xe::kernel::xboxkrnl::NowSeconds();
     }
     ++counted_;
     double now = xe::kernel::xboxkrnl::NowSeconds();
+    {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      const double work = now - time_s;
+      ++stats_.frames;
+      stats_.camera_age += camera_age_s;
+      stats_.work += work;
+      stats_.work_max = std::max(stats_.work_max, work);
+      stats_.players = std::max<uint32_t>(stats_.players, uint32_t(pose_count));
+      if (stats_start_ == 0.0) {
+        stats_start_ = now;
+      } else if (now - stats_start_ >= 5.0) {
+        const double span = now - stats_start_;
+        const double n = std::max<uint32_t>(stats_.frames, 1);
+        XELOGI(
+            "Kinect webcam: {:.1f} fps, camera delay {:.0f} ms, processing "
+            "{:.0f} ms (max {:.0f}), game takes {:.1f} frames/s, a frame "
+            "waits {:.0f} ms for the game, up to {} players",
+            stats_.frames / span, 1000.0 * stats_.camera_age / n,
+            1000.0 * stats_.work / n, 1000.0 * stats_.work_max,
+            stats_.reads / span,
+            stats_.reads ? 1000.0 * stats_.wait / stats_.reads : 0.0,
+            stats_.players);
+        stats_ = Stats();
+        stats_start_ = now;
+      }
+    }
     if (now - count_start_ >= 1.0) {
       fps_ = float(counted_ / (now - count_start_));
       counted_ = 0;
@@ -469,6 +529,11 @@ bool WebcamEngine::Read(uint16_t* depth_mm, uint8_t* rgb,
   std::memcpy(depth_mm, depth_.data(), depth_.size() * sizeof(uint16_t));
   std::memcpy(rgb, rgb_.data(), rgb_.size());
   *frame_number = frame_;
+  {
+    std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+    ++stats_.reads;
+    stats_.wait += xe::kernel::xboxkrnl::NowSeconds() - frame_time_;
+  }
   return true;
 }
 
@@ -502,7 +567,14 @@ std::string WebcamKinect::status() const { return Engine().status(); }
            fromConnection:(AVCaptureConnection*)connection {
   CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sampleBuffer);
   if (frame && self.engine) {
-    self.engine->Process(frame, xe::kernel::xboxkrnl::NowSeconds());
+    // How old the picture already is: its timestamp is on the host clock.
+    double age = CMTimeGetSeconds(
+        CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()),
+                       CMSampleBufferGetPresentationTimeStamp(sampleBuffer)));
+    if (!(age >= 0.0 && age < 5.0)) {
+      age = 0.0;
+    }
+    self.engine->Process(frame, xe::kernel::xboxkrnl::NowSeconds(), age);
   }
 }
 @end
