@@ -26,6 +26,27 @@ namespace kernel {
 namespace xam {
 
 // Start/End
+// Kinect titles xenia-kinect2 was tested with, which it runs with
+// allow_avatar_initialization on.
+static bool IsKinectTitle() {
+  switch (kernel_state()->title_id()) {
+    case 0x373307D9:  // Dance Central 3
+    case 0x42560824:  // Disney Fantasia: Music Evolved
+    case 0x4D5308C9:  // Kinect Sports
+    case 0x4D5308ED:  // Kinect Adventures!
+    case 0x4D53090E:  // Kinect Star Wars
+    case 0x4D5309D6:  // Kinect Sports: Season Two
+    case 0x4D5309DF:  // The Gunstringer
+    case 0x53450846:  // Rise of Nightmares
+    case 0x5553084C:  // Child of Eden
+    case 0x555308B5:  // Just Dance 4
+    case 0x5841125C:  // Kinect Party
+      return true;
+    default:
+      return false;
+  }
+}
+
 dword_result_t XamAvatarInitialize_entry(
     dword_t coordinate_system,  // 1, 2, 4, etc
     dword_t unk2,               // 0 or 1
@@ -38,7 +59,9 @@ dword_result_t XamAvatarInitialize_entry(
     return X_STATUS_SUCCESS;
   }
 
-  return cvars::allow_avatar_initialization ? X_STATUS_SUCCESS : ~0u;
+  return cvars::allow_avatar_initialization || IsKinectTitle()
+             ? X_STATUS_SUCCESS
+             : ~0u;
 }
 DECLARE_XAM_EXPORT1(XamAvatarInitialize, kAvatars, kStub);
 
