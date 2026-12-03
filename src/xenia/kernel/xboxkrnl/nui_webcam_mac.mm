@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -45,6 +46,11 @@ DEFINE_double(nui_webcam_game_fps, 0.0,
               "30). Fewer lets a game whose Kinect tracking falls behind "
               "catch up instead of running late.",
               "NUI");
+DEFINE_int32(nui_webcam_max_players, 4,
+             "Most people the webcam Kinect shows the game (1-4). 1 for a "
+             "single player keeps a picture or someone passing by from "
+             "becoming a second player.",
+             "NUI");
 DECLARE_bool(nui_skeleton_log);
 DECLARE_path(log_file);
 DEFINE_string(nui_webcam_device, "",
@@ -403,10 +409,12 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s,
                  : a.confidence < b.confidence ? NSOrderedDescending
                                                : NSOrderedSame;
         }];
+    const size_t max_players = size_t(std::clamp<int32_t>(
+        cvars::nui_webcam_max_players, 1, WebcamDepthSynth::kMaxPlayers));
     WebcamPose poses[WebcamDepthSynth::kMaxPlayers];
     size_t pose_count = 0;
     for (VNHumanBodyPoseObservation* observation in people) {
-      if (pose_count >= WebcamDepthSynth::kMaxPlayers) {
+      if (pose_count >= max_players) {
         break;
       }
       WebcamPose& pose = poses[pose_count];
@@ -434,6 +442,37 @@ void WebcamEngine::Process(CVPixelBufferRef frame, double time_s,
       } else {
         pose = WebcamPose();
       }
+    }
+
+    // A body much smaller in the picture than the biggest is not a player:
+    // a poster, a photo, the dancer on a TV, a toy. The game took one for a
+    // second person standing 3.6 m away, 80 cm tall.
+    if (pose_count > 1) {
+      float size[WebcamDepthSynth::kMaxPlayers] = {};
+      float biggest = 0.0f;
+      for (size_t i = 0; i < pose_count; ++i) {
+        const WebcamPose& p = poses[i];
+        auto seen = [&](WebcamJoint j) { return p.confidence[j] >= 0.2f; };
+        auto span = [&](WebcamJoint a, WebcamJoint b) {
+          return std::hypot(p.x[a] - p.x[b], (p.y[a] - p.y[b]) * 0.75f);
+        };
+        if (seen(kJointNeck) && seen(kJointRoot)) {
+          size[i] = span(kJointNeck, kJointRoot);
+        } else if (seen(kJointLeftShoulder) && seen(kJointRightShoulder)) {
+          size[i] = 1.45f * span(kJointLeftShoulder, kJointRightShoulder);
+        }
+        biggest = std::max(biggest, size[i]);
+      }
+      size_t kept = 0;
+      for (size_t i = 0; i < pose_count; ++i) {
+        if (size[i] >= 0.45f * biggest) {
+          poses[kept++] = poses[i];
+        }
+      }
+      for (size_t i = kept; i < pose_count; ++i) {
+        poses[i] = WebcamPose();
+      }
+      pose_count = kept;
     }
 
     // The person mask, cropped to the same 4:3 picture.
