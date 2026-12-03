@@ -109,6 +109,8 @@ class WebcamDepthSynth {
     std::array<Point, kJointCount> points{};     // smoothed, as seen
     std::array<Point, kJointCount> predicted{};  // lead_ms_ ahead
     std::array<float, kJointCount> vx{}, vy{};   // half-size pixels / second
+    std::array<float, kJointCount> speed{};      // smoothed, for the filter
+    std::array<uint8_t, kJointCount> held{};     // frames kept while unseen
     double last_time = 0.0;
     float distance = 2.4f;
     // Real arm part lengths (metres), the longest they have looked.

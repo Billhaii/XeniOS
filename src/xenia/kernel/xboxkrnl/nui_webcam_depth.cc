@@ -55,6 +55,11 @@ constexpr Bone kBones[] = {
 constexpr size_t kBoneCount = sizeof(kBones) / sizeof(kBones[0]);
 
 constexpr float kVisible = 0.2f;
+// Smoothing factor of a low-pass filter at cutoff_hz for a step of dt_s.
+inline float Alpha(float cutoff_hz, float dt_s) {
+  const float tau = 1.0f / (6.2831853f * cutoff_hz);
+  return 1.0f / (1.0f + tau / dt_s);
+}
 
 float Length(float x, float y) { return std::sqrt(x * x + y * y); }
 
@@ -160,23 +165,44 @@ void WebcamDepthSynth::UpdatePoints(Person& person, const WebcamPose& pose,
     person.vx.fill(0.0f);
     person.vy.fill(0.0f);
   } else {
+    const float dt_s = float(std::clamp(dt, 0.005, 0.25));
     for (uint32_t i = 0; i < kJointCount; ++i) {
       Point& p = person.points[i];
-      const Point& s = seen[i];
-      // Light smoothing against jitter; fast moves go through at once.
-      float jump = std::max(std::abs(s.x - p.x), std::abs(s.y - p.y));
-      float alpha = std::clamp(jump / 8.0f, 0.7f, 1.0f);
+      Point s = seen[i];
+      // A joint lost for a moment (a blurred hand) stays where it was rather
+      // than vanishing: a hand gone for one frame made the game's tracker
+      // lose it, and a hand cursor held still jumped away.
+      if (s.confidence < kVisible) {
+        if (p.confidence >= kVisible && person.held[i] < 8) {
+          ++person.held[i];
+          person.vx[i] *= 0.5f;
+          person.vy[i] *= 0.5f;
+          continue;
+        }
+        p = s;
+        person.vx[i] = person.vy[i] = person.speed[i] = 0.0f;
+        continue;
+      }
+      person.held[i] = 0;
+      if (p.confidence < kVisible) {
+        p = s;
+        person.vx[i] = person.vy[i] = person.speed[i] = 0.0f;
+        continue;
+      }
+      // One-euro filter: strong smoothing while a joint is still (the
+      // camera's pose wobbles a few pixels, and the game read that as a
+      // shaking hand), almost none while it moves fast (no delay).
+      float raw_speed = Length(s.x - p.x, s.y - p.y) / dt_s;
+      person.speed[i] += Alpha(1.5f, dt_s) * (raw_speed - person.speed[i]);
+      float cutoff = 1.2f + 0.025f * person.speed[i];
+      float alpha = Alpha(cutoff, dt_s);
       float old_x = p.x, old_y = p.y;
       p.x += alpha * (s.x - p.x);
       p.y += alpha * (s.y - p.y);
       p.confidence = s.confidence;
-      if (dt > 0.005 && dt < 0.25 && s.confidence >= kVisible) {
-        float vx = float((p.x - old_x) / dt), vy = float((p.y - old_y) / dt);
-        person.vx[i] = 0.6f * vx + 0.4f * person.vx[i];
-        person.vy[i] = 0.6f * vy + 0.4f * person.vy[i];
-      } else {
-        person.vx[i] = person.vy[i] = 0.0f;
-      }
+      float vx = (p.x - old_x) / dt_s, vy = (p.y - old_y) / dt_s;
+      person.vx[i] = 0.6f * vx + 0.4f * person.vx[i];
+      person.vy[i] = 0.6f * vy + 0.4f * person.vy[i];
     }
   }
   person.active = true;
