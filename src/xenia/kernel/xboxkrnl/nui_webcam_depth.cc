@@ -336,7 +336,7 @@ void WebcamDepthSynth::Build(const WebcamPose* poses, size_t pose_count,
     size_t first, count;
     int x0, y0, x1, y1;
   };
-  Seg segs[kMaxPlayers * kBoneCount];
+  Seg segs[kMaxPlayers * (kBoneCount + 2)];
   Group groups[kMaxPlayers];
   size_t seg_count = 0, group_count = 0;
   int x0 = int(kW), y0 = int(kH), x1 = 0, y1 = 0;
@@ -347,17 +347,16 @@ void WebcamDepthSynth::Build(const WebcamPose* poses, size_t pose_count,
     Group& g = groups[group_count];
     g.first = seg_count;
     float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f, r_max = 0;
-    for (const Bone& bone : kBones) {
-      const Point& a = person.predicted[bone.a];
-      const Point& b = person.predicted[bone.b];
-      if (a.confidence < kVisible || b.confidence < kVisible) continue;
+    // a and b where prediction put them, a_now and b_now where they are in
+    // the camera frame (the silhouette is taken from there).
+    auto add = [&](const Point& a, const Point& b, const Point& a_now,
+                   const Point& b_now, float radius) {
       Seg& s = segs[seg_count++];
-      const float r_px = std::max(bone.radius * ppm, 0.5f);
+      const float r_px = std::max(radius * ppm, 0.5f);
       const float reach = 2.5f * r_px + 1.0f;
       const float vx = b.x - a.x, vy = b.y - a.y, vv = vx * vx + vy * vy;
-      s = {a.x, a.y, a.z, b.x, b.y, b.z, r_px, bone.radius * 1000.0f, base,
-           a.x - person.points[bone.a].x, a.y - person.points[bone.a].y,
-           b.x - person.points[bone.b].x, b.y - person.points[bone.b].y,
+      s = {a.x, a.y, a.z, b.x, b.y, b.z, r_px, radius * 1000.0f, base,
+           a.x - a_now.x, a.y - a_now.y, b.x - b_now.x, b.y - b_now.y,
            std::min(a.x, b.x) - reach, std::min(a.y, b.y) - reach,
            std::max(a.x, b.x) + reach, std::max(a.y, b.y) + reach,
            vx, vy, vv > 1e-6f ? 1.0f / vv : 0.0f, 1.0f / (r_px * r_px)};
@@ -366,6 +365,29 @@ void WebcamDepthSynth::Build(const WebcamPose* poses, size_t pose_count,
       min_y = std::min({min_y, a.y, b.y});
       max_y = std::max({max_y, a.y, b.y});
       r_max = std::max(r_max, s.r_px);
+    };
+    for (const Bone& bone : kBones) {
+      const Point& a = person.predicted[bone.a];
+      const Point& b = person.predicted[bone.b];
+      if (a.confidence < kVisible || b.confidence < kVisible) continue;
+      add(a, b, person.points[bone.a], person.points[bone.b], bone.radius);
+    }
+    // The hands past the wrists, on along the forearm: the camera's pose has
+    // no hand, and without one the game's tracker often only guessed where
+    // the hand was (and the Kinect cursor follows the hand).
+    for (auto [el_j, wr_j] : {std::pair{kJointLeftElbow, kJointLeftWrist},
+                              std::pair{kJointRightElbow, kJointRightWrist}}) {
+      const Point& el = person.predicted[el_j];
+      const Point& wr = person.predicted[wr_j];
+      if (el.confidence < kVisible || wr.confidence < kVisible) continue;
+      Point hand = wr;
+      hand.x += 0.4f * (wr.x - el.x);
+      hand.y += 0.4f * (wr.y - el.y);
+      hand.z += 0.4f * (wr.z - el.z);
+      Point hand_now = person.points[wr_j];
+      hand_now.x += hand.x - wr.x;
+      hand_now.y += hand.y - wr.y;
+      add(wr, hand, person.points[wr_j], hand_now, 0.045f);
     }
     g.count = seg_count - g.first;
     if (!g.count) continue;
