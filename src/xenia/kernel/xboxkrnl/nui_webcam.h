@@ -72,6 +72,8 @@ class WebcamDepthSynth {
   void set_lead_ms(float lead_ms) { lead_ms_ = lead_ms; }
   // The players' height, for their distance from the camera.
   void set_player_height(float metres) { player_height_ = metres; }
+  // Whether the picture shows the floor below the camera, or only the wall.
+  void set_floor(bool floor) { floor_ = floor; }
 
   // poses: the people seen in this frame (the first kMaxPlayers are used).
   // mask: mask_width * mask_height bytes, 0-255 person probability (everyone
@@ -128,6 +130,7 @@ class WebcamDepthSynth {
 
   float lead_ms_ = 70.0f;
   float player_height_ = 1.65f;
+  bool floor_ = false;
   float cam_height_ = 0.9f;
   float far_distance_ = 2.4f;  // the furthest player, for the wall
   std::array<Person, kMaxPlayers> people_{};

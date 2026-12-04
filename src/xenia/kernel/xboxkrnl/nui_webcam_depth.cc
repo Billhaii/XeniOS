@@ -299,13 +299,14 @@ void WebcamDepthSynth::UpdateArmReach(Person& person) {
 }
 
 void WebcamDepthSynth::Background(std::vector<float>& depth) const {
-  // A wall behind the players and the floor below the camera.
+  // A wall behind the players, and the floor below the camera if asked for
+  // (games took the floor near the feet as part of the player).
   const float wall =
       std::clamp(far_distance_ * 1000.0f + 1500.0f, 3000.0f, 4000.0f);
   for (uint32_t y = 0; y < kH; ++y) {
     float dy = y + 0.5f - kH / 2.0f;
     float row = wall;
-    if (dy > 0.5f) {
+    if (floor_ && dy > 0.5f) {
       row = std::min(wall, cam_height_ * 1000.0f * kFocal / dy);
     }
     std::fill(depth.begin() + y * kW, depth.begin() + (y + 1) * kW, row);

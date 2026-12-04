@@ -51,6 +51,11 @@ DEFINE_int32(nui_webcam_max_players, 4,
              "single player keeps a picture or someone passing by from "
              "becoming a second player.",
              "NUI");
+DEFINE_bool(nui_webcam_floor, false,
+            "Show the floor in the webcam Kinect's depth picture. Off, the "
+            "player stands in front of a wall only: games took the floor near "
+            "the feet as part of the player's outline.",
+            "NUI");
 DECLARE_bool(nui_skeleton_log);
 DECLARE_path(log_file);
 DEFINE_string(nui_webcam_device, "",
@@ -313,6 +318,7 @@ bool WebcamEngine::Start() {
   }
   synth_.set_lead_ms(float(cvars::nui_webcam_lead_ms));
   synth_.set_player_height(float(cvars::nui_webcam_player_height));
+  synth_.set_floor(cvars::nui_webcam_floor);
   AVAuthorizationStatus access =
       [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
   if (access == AVAuthorizationStatusDenied ||
